@@ -1,0 +1,204 @@
+mkdir -p ~/unit0_ws/src/unit0_description/scripts && python3 - << 'EOF' && chmod +x ~/unit0_ws/src/unit0_description/scripts/unit0_key_rviz_sim.py && python3 -m py_compile ~/unit0_ws/src/unit0_description/scripts/unit0_key_rviz_sim.py
+import pathlib, textwrap
+
+code = textwrap.dedent("""\
+    #!/usr/bin/env python3
+    import math
+    import select
+    import sys
+    import termios
+    import tty
+    import rclpy
+    from rclpy.node import Node
+    from nav_msgs.msg import Odometry, Path
+    from geometry_msgs.msg import PoseStamped, TransformStamped
+    from sensor_msgs.msg import JointState
+    from tf2_ros import TransformBroadcaster
+
+
+    class Unit0RvizSim(Node):
+        def __init__(self):
+            super().__init__('unit0_rviz_sim')
+            self.tf_broadcaster = TransformBroadcaster(self)
+            self.joint_pub = self.create_publisher(JointState, '/joint_states', 10)
+            self.odom_pub = self.create_publisher(Odometry, '/odom', 10)
+            self.path_pub = self.create_publisher(Path, '/unit0_path', 10)
+
+            self.x = 0.0
+            self.y = 0.0
+            self.yaw = 0.0
+            self.lin_vel = 0.0
+            self.ang_vel = 0.0
+
+            # Current and target flipper angles (radians)
+            self.front_flipper = 0.0
+            self.rear_flipper = 0.0
+            self.target_front_flipper = 0.0
+            self.target_rear_flipper = 0.0
+
+            # Smooth actuator speed (rad/sec)
+            self.flipper_speed = 0.55
+
+            self.wheel_angles = [0.0] * 8
+
+            self.path_msg = Path()
+            self.path_msg.header.frame_id = 'odom'
+
+            self.dt = 0.05
+            self.update()
+            self.timer = self.create_timer(self.dt, self.update)
+
+        @staticmethod
+        def _step_toward(current: float, target: float, max_delta: float) -> float:
+            diff = target - current
+            if abs(diff) <= max_delta:
+                return target
+            return current + max_delta * (1.0 if diff > 0.0 else -1.0)
+
+        def handle_key(self, key: str):
+            k = key.lower()
+            if k == 'w':
+                self.lin_vel = 0.35
+                self.ang_vel = 0.0
+                print("\\r[KEY: W] Forward                  ", end="", flush=True)
+            elif k == 's':
+                self.lin_vel = -0.35
+                self.ang_vel = 0.0
+                print("\\r[KEY: S] Backward                 ", end="", flush=True)
+            elif k == 'a':
+                self.lin_vel = 0.10
+                self.ang_vel = 0.90
+                print("\\r[KEY: A] Turn Left                ", end="", flush=True)
+            elif k == 'd':
+                self.lin_vel = 0.10
+                self.ang_vel = -0.90
+                print("\\r[KEY: D] Turn Right               ", end="", flush=True)
+            elif k == 't':
+                # Front flippers up, back flippers down
+                self.target_front_flipper = 0.65
+                self.target_rear_flipper = 0.65
+                print("\\r[KEY: T] Front Up / Back Down     ", end="", flush=True)
+            elif k == 'g':
+                # Front flippers down, back flippers up
+                self.target_front_flipper = -0.65
+                self.target_rear_flipper = -0.65
+                print("\\r[KEY: G] Front Down / Back Up     ", end="", flush=True)
+            elif k == 'f':
+                # Smoothly reset all flippers back to initial level (0.0 rad)
+                self.target_front_flipper = 0.0
+                self.target_rear_flipper = 0.0
+                print("\\r[KEY: F] Smooth Reset Level       ", end="", flush=True)
+            elif k == 'h':
+                self.lin_vel = 0.0
+                self.ang_vel = 0.0
+                print("\\r[KEY: H] E-STOP (Motion Halted)   ", end="", flush=True)
+
+        def update(self):
+            now = self.get_clock().now().to_msg()
+
+            max_step = self.flipper_speed * self.dt
+            self.front_flipper = self._step_toward(
+                self.front_flipper, self.target_front_flipper, max_step
+            )
+            self.rear_flipper = self._step_toward(
+                self.rear_flipper, self.target_rear_flipper, max_step
+            )
+
+            self.yaw += self.ang_vel * self.dt
+            self.x += self.lin_vel * math.cos(self.yaw) * self.dt
+            self.y += self.lin_vel * math.sin(self.yaw) * self.dt
+
+            left_spin = (self.lin_vel - self.ang_vel * 0.25) / 0.075 * self.dt
+            right_spin = (self.lin_vel + self.ang_vel * 0.25) / 0.075 * self.dt
+            for i in range(8):
+                self.wheel_angles[i] += left_spin if i % 2 == 0 else right_spin
+
+            t = TransformStamped()
+            t.header.stamp = now
+            t.header.frame_id = 'odom'
+            t.child_frame_id = 'base_footprint'
+            t.transform.translation.x = self.x
+            t.transform.translation.y = self.y
+            t.transform.translation.z = 0.0
+            t.transform.rotation.z = math.sin(self.yaw * 0.5)
+            t.transform.rotation.w = math.cos(self.yaw * 0.5)
+            self.tf_broadcaster.sendTransform(t)
+
+            js = JointState()
+            js.header.stamp = now
+            js.name = [
+                'front_left_flipper_joint',
+                'front_right_flipper_joint',
+                'rear_left_flipper_joint',
+                'rear_right_flipper_joint',
+                'main_fl_wheel_joint',
+                'main_fr_wheel_joint',
+                'main_rl_wheel_joint',
+                'main_rr_wheel_joint',
+                'fl_end_wheel_joint',
+                'fr_end_wheel_joint',
+                'rl_end_wheel_joint',
+                'rr_end_wheel_joint',
+            ]
+            js.position = [
+                self.front_flipper,
+                self.front_flipper,
+                self.rear_flipper,
+                self.rear_flipper,
+                *self.wheel_angles,
+            ]
+            self.joint_pub.publish(js)
+
+            odom = Odometry()
+            odom.header.stamp = now
+            odom.header.frame_id = 'odom'
+            odom.child_frame_id = 'base_footprint'
+            odom.pose.pose.position.x = self.x
+            odom.pose.pose.position.y = self.y
+            odom.pose.pose.orientation.z = math.sin(self.yaw * 0.5)
+            odom.pose.pose.orientation.w = math.cos(self.yaw * 0.5)
+            self.odom_pub.publish(odom)
+
+            pose = PoseStamped()
+            pose.header.stamp = now
+            pose.header.frame_id = 'odom'
+            pose.pose = odom.pose.pose
+            self.path_msg.header.stamp = now
+            self.path_msg.poses.append(pose)
+            if len(self.path_msg.poses) > 400:
+                self.path_msg.poses.pop(0)
+            self.path_pub.publish(self.path_msg)
+
+
+    def main():
+        rclpy.init()
+        node = Unit0RvizSim()
+        fd = sys.stdin.fileno()
+        old_settings = termios.tcgetattr(fd)
+        try:
+            tty.setcbreak(fd)
+            print("Unit 0 RViz2 Control: [W/A/S/D] Move | [T] Front Up/Back Dn | [G] Front Dn/Back Up | [F] Reset Level | [H] E-Stop | [Ctrl+C] Quit")
+            while rclpy.ok():
+                rclpy.spin_once(node, timeout_sec=0.02)
+                rlist, _, _ = select.select([sys.stdin], [], [], 0.0)
+                if rlist:
+                    ch = sys.stdin.read(1)
+                    node.handle_key(ch)
+        except KeyboardInterrupt:
+            print("\\nExiting Unit 0 keyboard controller.")
+        finally:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
+            node.destroy_node()
+            rclpy.shutdown()
+
+
+    if __name__ == '__main__':
+        main()
+""")
+
+out_path = pathlib.Path.home() / "unit0_ws/src/unit0_description/scripts/unit0_key_rviz_sim.py"
+out_path.write_text(code, encoding="utf-8")
+EOF
+
+
+pkill -f "[r]obot_state_publisher" || true; pkill -f "[j]oint_state_publisher_gui" || true; pkill -f "[r]viz2" || true; source /opt/ros/jazzy/setup.bash && python3 -c 'import yaml, pathlib; u=pathlib.Path.home()/"unit0_ws/src/unit0_description/urdf/unit_0.urdf"; pathlib.Path("/tmp/u0.yaml").write_text(yaml.safe_dump({"/**":{"ros__parameters":{"robot_description":u.read_text()}}}))' && ros2 run robot_state_publisher robot_state_publisher --ros-args --params-file /tmp/u0.yaml >/tmp/rsp.log 2>&1 & ros2 run rviz2 rviz2 >/tmp/rviz.log 2>&1 & sleep 2 && python3 ~/unit0_ws/src/unit0_description/scripts/unit0_key_rviz_sim.py
